@@ -18,7 +18,20 @@ st.title("PO Tracking Processor")
 st.markdown("Upload Open CD file and generate PO Tracking report")
 
 # =====================================================
-# HELPER FUNCTIONS
+# COLUMN MAPPING
+# =====================================================
+
+PART_COL = "Part_No"
+VENDOR_COL = "Vendor_Code"
+SITE_COL = "Site"
+
+STORE_COL = "Store_Qty"
+IQC_COL = "IQC_QTY"
+PO_COL = "PO_QTY"
+ASN_COL = "Asn Qty"
+
+# =====================================================
+# HELPERS
 # =====================================================
 
 def safe_rename_column(df, old_name, new_name):
@@ -58,30 +71,40 @@ def detect_month_columns(df):
     return month_cols
 
 
+def get_supply(row):
+
+    supply = 0
+
+    for col in [
+        STORE_COL,
+        IQC_COL,
+        PO_COL,
+        ASN_COL
+    ]:
+
+        if col in row.index:
+
+            val = pd.to_numeric(
+                row[col],
+                errors="coerce"
+            )
+
+            if pd.notna(val):
+                supply += val
+
+    return supply
+
+
 def calculate_runout(row, month_cols):
 
-    supply = (
-        pd.to_numeric(
-            row.get("Store_Qty", 0),
-            errors="coerce"
-        )
-        +
-        pd.to_numeric(
-            row.get("IQC_QTY", 0),
-            errors="coerce"
-        )
-        +
-        pd.to_numeric(
-            row.get("PO_QTY", 0),
-            errors="coerce"
-        )
-    )
+    supply = get_supply(row)
 
-    supply = 0 if pd.isna(supply) else supply
+    cumulative_demand = 0
 
-    balance = supply
-
-    for col in month_cols:
+    for month_no, col in enumerate(
+        month_cols,
+        start=1
+    ):
 
         demand = pd.to_numeric(
             row[col],
@@ -90,36 +113,20 @@ def calculate_runout(row, month_cols):
 
         demand = 0 if pd.isna(demand) else demand
 
-        balance -= demand
+        cumulative_demand += demand
 
-        if balance < 0:
-            return str(col)
+        if cumulative_demand > supply:
 
-    return "999"
+            return month_no - 1
+
+    return 999
 
 
 def calculate_excess(row, month_cols):
 
-    supply = (
-        pd.to_numeric(
-            row.get("Store_Qty", 0),
-            errors="coerce"
-        )
-        +
-        pd.to_numeric(
-            row.get("IQC_QTY", 0),
-            errors="coerce"
-        )
-        +
-        pd.to_numeric(
-            row.get("PO_QTY", 0),
-            errors="coerce"
-        )
-    )
+    supply = get_supply(row)
 
-    supply = 0 if pd.isna(supply) else supply
-
-    demand = (
+    total_demand = (
         pd.to_numeric(
             row[month_cols],
             errors="coerce"
@@ -130,7 +137,7 @@ def calculate_excess(row, month_cols):
 
     return max(
         0,
-        supply - demand
+        supply - total_demand
     )
 
 
@@ -158,8 +165,14 @@ def calculate_status(row):
 
     runout = row["Run_out_stock_until"]
 
-    if runout == "999":
+    if runout >= 18:
         return "Excess PO"
+
+    if runout <= 5:
+        return "Lack PO"
+
+    if runout <= 9:
+        return "Lack PO"
 
     return "Follow"
 
@@ -180,19 +193,16 @@ def process_file(df):
         today_col_name
     )
 
-    if "Type" not in df.columns:
-        raise ValueError(
-            "Input file must contain column Type"
-        )
+    if "Type" in df.columns:
 
-    df = df[
-        df["Type"].isin(
-            ["Firm", "Forecast"]
-        )
-    ].copy()
+        df = df[
+            df["Type"].isin(
+                ["Firm", "Forecast"]
+            )
+        ].copy()
 
     # ==========================================
-    # GROUP MONTH
+    # GROUP DATE TO MONTH
     # ==========================================
 
     col_month_map = {}
@@ -253,24 +263,33 @@ def process_file(df):
     )
 
     # ==========================================
-    # GROUP KEY
+    # GROUP BY
     # ==========================================
 
-    groupby_cols = []
+    groupby_cols = [
+        VENDOR_COL,
+        SITE_COL,
+        PART_COL
+    ]
 
-    if "Vendor_Code" in df_result.columns:
-        groupby_cols.append("Vendor_Code")
+    groupby_cols = [
+        c for c in groupby_cols
+        if c in df_result.columns
+    ]
 
-    if "Site" in df_result.columns:
-        groupby_cols.append("Site")
+    agg_dict = {}
 
-    if "Part_No" in df_result.columns:
-        groupby_cols.append("Part_No")
+    for col in df_result.columns:
 
-    if len(groupby_cols) == 0:
-        raise ValueError(
-            "Cannot find Vendor_Code / Site / Part_No"
-        )
+        if col in groupby_cols:
+            continue
+
+        if pd.api.types.is_numeric_dtype(
+            df_result[col]
+        ):
+            agg_dict[col] = "sum"
+        else:
+            agg_dict[col] = "first"
 
     df_result = (
         df_result
@@ -278,14 +297,12 @@ def process_file(df):
             groupby_cols,
             dropna=False
         )
-        .sum(
-            numeric_only=True
-        )
+        .agg(agg_dict)
         .reset_index()
     )
 
     # ==========================================
-    # CALCULATE LOGIC
+    # KPI
     # ==========================================
 
     month_cols = detect_month_columns(
@@ -352,7 +369,9 @@ if uploaded_file:
             "Reading file..."
         ):
 
-            if uploaded_file.name.endswith(".xlsb"):
+            if uploaded_file.name.endswith(
+                ".xlsb"
+            ):
 
                 df = pd.read_excel(
                     uploaded_file,
@@ -368,6 +387,14 @@ if uploaded_file:
         st.success(
             f"Loaded {len(df):,} rows"
         )
+
+        if st.checkbox(
+            "Show Columns"
+        ):
+
+            st.write(
+                df.columns.tolist()
+            )
 
         st.dataframe(
             df.head(),
@@ -386,7 +413,7 @@ if uploaded_file:
             )
 
             st.dataframe(
-                result.head(20),
+                result.head(50),
                 use_container_width=True
             )
 
@@ -403,18 +430,13 @@ if uploaded_file:
                     sheet_name="Result"
                 )
 
-            today_str = datetime.today().strftime(
-                "%Y%m%d"
-            )
-
             st.download_button(
                 label="Download Result",
                 data=output.getvalue(),
-                file_name=f"PO_Tracking_{today_str}.xlsx",
+                file_name=f"PO_Tracking_{datetime.today().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
 
     except Exception as e:
 
         st.error(str(e))
-
